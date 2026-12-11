@@ -18,6 +18,7 @@ GATEWAY_URL = os.getenv("GATEWAY_URL", "http://gateway:8080")
 DOMINIO = f"{GATEWAY_URL}/api/dominio"
 CAMPANAS = f"{GATEWAY_URL}/api/campanas"          # POST encola el texto del LLM (worker + RabbitMQ)
 PREDICCIONES = f"{GATEWAY_URL}/api/predicciones"  # GET /{job_id} devuelve el texto cuando esta listo
+METRICAS = f"{GATEWAY_URL}/api/metricas"          # POST /recomendaciones: entrega reportada al backend
 MIN_PRODUCTOS, MAX_PRODUCTOS = 4, 8
 RESERVA_TTL_S = 300                               # la lista de mas vendidos se refresca cada 5 min
 LLM_ESPERA_MAX_S = int(os.getenv("LLM_ESPERA_MAX_S", "30"))
@@ -167,6 +168,26 @@ def recomendar(usuario_id: str) -> tuple[list[dict], bool, str | None]:
     return productos, True, motivo or "Habia pocas recomendaciones personalizadas; se completo con los mas vendidos."
 
 
+def reportar_entrega(usuario_id: str, cantidad: int, reserva: bool, motivo: str | None) -> None:
+    """Informa la entrega a GET /api/metricas del backend (persistente, a diferencia de los
+    contadores en memoria). Va en un hilo aparte: si el backend no responde, la pagina no espera."""
+    if reserva and motivo and ("RN2" in motivo or "consentimiento" in motivo.lower()):
+        origen = "regla"
+    else:
+        origen = "reserva" if reserva else "personalizado"
+    cuerpo = {"usuario_id": usuario_id[:50] or None, "cantidad": min(cantidad, 24),
+              "con_reserva": reserva, "origen": origen, "motivo": (motivo or "")[:300] or None}
+
+    def enviar():
+        try:
+            headers = {"X-API-Key": API_KEY} if API_KEY else None
+            httpx.request("POST", f"{METRICAS}/recomendaciones", json=cuerpo, headers=headers, timeout=2.0)
+        except Exception:
+            pass  # la metrica es secundaria: nunca rompe la pagina
+
+    threading.Thread(target=enviar, daemon=True).start()
+
+
 def _tono(texto: str) -> int:
     """Tono estable (0-359) por categoria, para la miniatura de cada producto."""
     return sum(ord(c) * (i + 1) for i, c in enumerate(texto.lower())) % 360
@@ -180,6 +201,7 @@ def recomendaciones_html(usuario_id: str, categoria: str = "") -> str:
     contar("entregadas")
     if reserva:
         contar("con_reserva")
+    reportar_entrega(usuario_id, len(productos), reserva, motivo)
     elegida = categoria.strip().lower()
     productos = sorted(productos, key=lambda p: p["categoria"].lower() != elegida)  # la categoria consultada primero
     if reserva:
