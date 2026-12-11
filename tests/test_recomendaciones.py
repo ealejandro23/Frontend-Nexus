@@ -153,3 +153,47 @@ def test_sin_consentimiento_muestra_mas_vendidos_con_el_motivo(monkeypatch):
     r = predecir()
     assert "no dio consentimiento" in r.text and "Lista de reserva (mas vendidos)" in r.text
     assert main._estadisticas["con_reserva"] == 1
+
+
+class _HiloInmediato:
+    """Ejecuta el hilo en el acto para poder revisar lo que se envio."""
+    def __init__(self, target, daemon=None):
+        self.target = target
+
+    def start(self):
+        self.target()
+
+
+def test_cada_entrega_se_reporta_a_las_metricas_del_backend(monkeypatch):
+    enviados = []
+    base = gateway(falla_personal=True)
+
+    def responder(metodo, url, **kwargs):
+        if url.endswith("/api/metricas/recomendaciones"):
+            enviados.append((metodo, kwargs["json"], kwargs.get("headers")))
+            return httpx.Response(202, json={"registrado": True}, request=httpx.Request(metodo, url))
+        return base(metodo, url, **kwargs)
+
+    monkeypatch.setattr(main.httpx, "request", responder)
+    monkeypatch.setattr(main.threading, "Thread", _HiloInmediato)
+    monkeypatch.setattr(main, "API_KEY", "clave-de-prueba-123456")
+    predecir()
+    assert len(enviados) == 1
+    metodo, cuerpo, headers = enviados[0]
+    assert metodo == "POST"
+    assert cuerpo["con_reserva"] is True and cuerpo["origen"] == "reserva" and cuerpo["cantidad"] == 8
+    assert headers == {"X-API-Key": "clave-de-prueba-123456"}
+
+
+def test_si_las_metricas_fallan_la_pagina_igual_responde(monkeypatch):
+    base = gateway(personales=productos("P", 8))
+
+    def responder(metodo, url, **kwargs):
+        if url.endswith("/api/metricas/recomendaciones"):
+            raise httpx.ConnectError("backend caido")
+        return base(metodo, url, **kwargs)
+
+    monkeypatch.setattr(main.httpx, "request", responder)
+    monkeypatch.setattr(main.threading, "Thread", _HiloInmediato)
+    r = predecir()
+    assert r.status_code == 200 and "Productos recomendados (8)" in r.text
