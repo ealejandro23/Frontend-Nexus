@@ -5,7 +5,7 @@ on:
     branches: [dev, main]
   push:
     branches: [main]
-    tags: ['ep3']
+    tags: ['ep3', 'eft']
 
 env:
   REGISTRY: ghcr.io
@@ -60,3 +60,48 @@ jobs:
         labels: ${{ steps.meta.outputs.labels }}
         platforms: linux/amd64
 
+  # Deploy a la EC2 por SSH: actualiza solo el servicio front a la imagen sha-<commit> y verifica por HTTPS.
+  # Secretos: EC2_HOST, EC2_SSH_KEY, API_KEY. Variables: DEPLOY_ENABLED, CLOUDFRONT_DOMAIN (URL HTTPS publica).
+  deploy:
+    name: Desplegar en EC2
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/tags/eft') &&
+      vars.DEPLOY_ENABLED == 'true'
+    timeout-minutes: 15
+    env:
+      REMOTE_DIR: /opt/nexo
+      SSH_USER: ec2-user
+    steps:
+    - name: Preparar SSH
+      env:
+        EC2_HOST: ${{ secrets.EC2_HOST }}
+        EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+      run: |
+        install -m 700 -d ~/.ssh
+        printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/nexo.pem && chmod 600 ~/.ssh/nexo.pem
+        ssh-keyscan -T 15 -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+    - name: Actualizar front a sha-${{ github.sha }}
+      env:
+        EC2_HOST: ${{ secrets.EC2_HOST }}
+      run: |
+        TAG="sha-${GITHUB_SHA::7}"
+        ssh -i ~/.ssh/nexo.pem "$SSH_USER@$EC2_HOST" bash -s -- "$REMOTE_DIR" "$TAG" <<'REMOTO'
+        set -euo pipefail
+        cd "$1"; TAG="$2"
+        if grep -qE '^FRONT_IMAGE_TAG=' .env; then sed -i "s/^FRONT_IMAGE_TAG=.*/FRONT_IMAGE_TAG=$TAG/" .env; else echo "FRONT_IMAGE_TAG=$TAG" >> .env; fi
+        chmod 600 .env
+        docker compose pull --quiet front
+        docker compose up -d front
+        docker compose ps front --format 'table {{.Name}}\t{{.Image}}\t{{.Status}}'
+        REMOTO
+    - name: Smoke test por HTTPS
+      env:
+        API_KEY: ${{ secrets.API_KEY }}
+        BASE: https://${{ vars.CLOUDFRONT_DOMAIN }}
+      run: |
+        for i in $(seq 1 30); do
+          codigo=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$BASE/api/health"); [ "$codigo" = 200 ] && break; sleep 5
+        done
+        echo "GET /api/health -> $codigo"; [ "$codigo" = 200 ] || { echo "::error::/api/health no respondio 200"; exit 1; }
