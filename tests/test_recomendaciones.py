@@ -197,3 +197,29 @@ def test_si_las_metricas_fallan_la_pagina_igual_responde(monkeypatch):
     monkeypatch.setattr(main.threading, "Thread", _HiloInmediato)
     r = predecir()
     assert r.status_code == 200 and "Productos recomendados (8)" in r.text
+
+
+def test_vista_de_metricas_muestra_los_datos_de_api_metricas(monkeypatch):
+    metricas = {"ventana_horas": 24, "estado": {"global": "ok", "checks": {"sagemaker": {"estado": "ok", "detalle": "InService"}}},
+                "predicciones": {"total": 10, "por_origen": {"sagemaker": 8, "reserva": 2},
+                                 "por_hora": [{"hora": "2026-12-12T10:00:00+00:00", "total": 10, "sagemaker": 8, "reserva": 2}]},
+                "latencia_ms": {"p50": 45, "p95": 180, "muestras": 10, "objetivo_p95": 200, "cumple_objetivo": True},
+                "modo_degradado": {"proporcion_predicciones_reserva": 0.2},
+                "recomendaciones": {"entregadas": 5, "con_lista_reserva": 1, "proporcion_lista_reserva": 0.2},
+                "version_modelo": {"endpoint_sagemaker": "nexo-recomendacion", "prediccion": {"actual": "sagemaker-xgboost"}}}
+
+    def responder(metodo, url, **kwargs):
+        return httpx.Response(200, json=metricas, request=httpx.Request(metodo, url))
+
+    monkeypatch.setattr(main.httpx, "request", responder)
+    r = cliente.get("/metricas")
+    assert r.status_code == 200
+    assert "nexo-recomendacion" in r.text and "180 ms" in r.text and "Cumple" in r.text and "20.0%" in r.text
+
+
+def test_vista_de_metricas_sin_backend_muestra_aviso(monkeypatch):
+    def caido(metodo, url, **kwargs):
+        raise httpx.ConnectError("sin conexion")
+    monkeypatch.setattr(main.httpx, "request", caido)
+    r = cliente.get("/metricas")
+    assert r.status_code == 200 and "No se pudo consultar GET /api/metricas" in r.text

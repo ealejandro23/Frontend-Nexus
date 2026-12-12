@@ -428,7 +428,7 @@ def barra_superior(activa: str) -> str:
         actual = ' aria-current="page"' if href == activa else ""
         return f'<a href="{href}"{actual}>{texto}</a>'
     return (f'<header class="barra"><div class="barra-interior"><a class="marca" href="/">Nexo<span>.</span></a>'
-            f'<nav>{enlace("/", "Recomendador")}{enlace("/dashboard", "Dashboard")}</nav></div></header>')
+            f'<nav>{enlace("/", "Recomendador")}{enlace("/dashboard", "Dashboard")}{enlace("/metricas", "Métricas")}</nav></div></header>')
 
 
 def _sin_tildes(texto: str) -> str:
@@ -959,5 +959,171 @@ const barras = (id, etiquetas, valores, horizontal, colores) => new Chart(docume
 barras("g-prop", D.prop[0], D.prop[1], false, ["#0f6b4f", "#5aa889", "#c9d9d1"]);
 barras("g-top", D.top[0], D.top[1], true);
 barras("g-reg", D.reg[0], D.reg[1], false);
+</script>
+</body></html>"""
+
+
+# ---------------------------------------------------------------------------
+# Vista de métricas (EFT 2.3): todo sale de GET /api/metricas del sistema; nada se calcula aquí.
+# ---------------------------------------------------------------------------
+MODELO_FECHA_ENTRENAMIENTO = os.getenv("MODELO_FECHA_ENTRENAMIENTO", "2026-11-22")
+
+
+def _pct(valor) -> str:
+    try:
+        return f"{float(valor):.1%}"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _ms(valor) -> str:
+    try:
+        return f"{float(valor):,.0f} ms".replace(",", ".")
+    except (TypeError, ValueError):
+        return "-"
+
+
+@app.get("/metricas", response_class=HTMLResponse)
+def vista_metricas():
+    import json as _json
+
+    try:
+        m, _ = llamar("GET", METRICAS)
+        m = m if isinstance(m, dict) else {}
+        error = ""
+    except ErrorServicio as e:
+        m, error = {}, str(e)
+
+    estado = m.get("estado") or {}
+    checks = estado.get("checks") or {}
+    nombres = {"base_datos": "Base de datos", "cola": "Cola RabbitMQ", "llm": "LLM (NVIDIA)", "sagemaker": "Modelo en SageMaker"}
+    disponibilidad = "".join(_estado_html(nombres.get(k, k), str(v.get("estado", "error")), str(v.get("detalle", "")))
+                             for k, v in checks.items() if isinstance(v, dict)) or \
+        _estado_html("Sistema", "error", error or "Sin datos de disponibilidad")
+
+    pred = m.get("predicciones") or {}
+    por_hora = pred.get("por_hora") or []
+    horas = [str(h.get("hora", ""))[11:16] for h in por_hora]
+    serie_sm = [int(h.get("sagemaker", 0)) for h in por_hora]
+    serie_res = [int(h.get("reserva", 0)) for h in por_hora]
+    por_origen = pred.get("por_origen") or {}
+
+    lat = m.get("latencia_ms") or {}
+    objetivo = lat.get("objetivo_p95", 200)
+    cumple = lat.get("cumple_objetivo")
+    veredicto = ('<span class="chip">Cumple</span>' if cumple else
+                 '<span class="chip reserva">No cumple</span>' if cumple is False else "")
+
+    deg = m.get("modo_degradado") or {}
+    reco = m.get("recomendaciones") or {}
+    camp = m.get("campanas") or {}
+    ver = m.get("version_modelo") or {}
+    ver_pred = ver.get("prediccion") or {}
+    http = m.get("api_http") or {}
+    errores = m.get("errores") or {}
+
+    def fila(rotulo, valor, nota=""):
+        return (f"<tr><td>{escape(rotulo)}</td><td class='num'>{valor}</td>"
+                f"<td class='nota-celda'>{escape(nota)}</td></tr>")
+
+    tabla_errores = "".join([
+        fila("Predicciones con modelo de respaldo", _pct(deg.get("proporcion_predicciones_reserva")),
+             f'{int(por_origen.get("reserva", 0))} de {int(pred.get("total", 0) or 0)} (SageMaker no respondió en 200 ms)'),
+        fila("Recomendaciones con lista de reserva", _pct(deg.get("proporcion_recomendaciones_reserva")),
+             f'{int(reco.get("con_lista_reserva", 0) or 0)} de {int(reco.get("entregadas", 0) or 0)} entregas'),
+        fila("Campañas en modo degradado", _pct(deg.get("proporcion_campanas_degradadas")),
+             f'{int(camp.get("degradadas", 0) or 0)} de {int(camp.get("total", 0) or 0)} (LLM caído o fuera de plazo)'),
+        fila("Mensajes en la cola de fallidos (DLQ)", escape(str(errores.get("jobs_en_dlq", "-"))), ""),
+        fila("Dependencias con error ahora", escape(", ".join(errores.get("dependencias_con_error") or []) or "Ninguna"), ""),
+    ])
+    familias = http.get("por_familia") or {}
+    respuestas = " · ".join(f"{escape(str(k))}: {int(v)}" for k, v in sorted(familias.items())) or "-"
+
+    datos = _json.dumps({"horas": horas, "sm": serie_sm, "res": serie_res})
+    aviso = f'<p class="error">No se pudo consultar GET /api/metricas. {escape(error)}</p>' if error else ""
+
+    return f"""<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nexo - Métricas</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>{ESTILOS}
+.tablero {{ max-width: 1180px; margin: 0 auto; padding: 1.75rem 1.25rem 3rem; display: grid; gap: 1.25rem; }}
+.cabecera h1 {{ font-size: 1.5rem; margin: 0; }} .cabecera p {{ color: var(--tinta-2); margin: .25rem 0 0; }}
+.dos {{ display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.25rem; }}
+.estados {{ list-style: none; margin: 0; padding: 0; }}
+.estado {{ display: grid; grid-template-columns: 14px 170px 110px minmax(0, 1fr); align-items: center; gap: .6rem;
+  padding: .55rem 0; border-bottom: 1px solid var(--linea); font-size: .92rem; }}
+.estado:last-child {{ border-bottom: 0; }}
+.punto {{ width: 10px; height: 10px; border-radius: 50%; }}
+.punto.ok {{ background: #1f9d6b; }} .punto.medio {{ background: #d79a1a; }} .punto.mal {{ background: #c2412b; }}
+.estado-nombre {{ font-weight: 600; }} .estado-texto {{ color: var(--tinta-2); }}
+.estado-detalle {{ color: var(--tinta-3); font-size: .84rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+.cifras {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); border: 1px solid var(--linea); border-radius: 9px; overflow: hidden; }}
+.cifra {{ padding: .9rem 1rem; border-right: 1px solid var(--linea); }} .cifra:last-child {{ border-right: 0; }}
+.cifra .valor {{ font-size: 1.6rem; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }}
+.cifra .rotulo {{ color: var(--tinta-2); font-size: .82rem; }}
+.grafico {{ position: relative; height: 260px; }}
+.nota-celda {{ color: var(--tinta-3); font-size: .84rem; }}
+.modelo {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .9rem 1.25rem; margin: 0; }}
+.modelo dt {{ color: var(--tinta-3); font-size: .76rem; text-transform: uppercase; letter-spacing: .03em; }}
+.modelo dd {{ margin: .15rem 0 0; font-weight: 600; overflow-wrap: anywhere; }}
+@media (max-width: 860px) {{ .dos {{ grid-template-columns: minmax(0, 1fr); }} .estado {{ grid-template-columns: 14px 1fr; }}
+  .estado-texto, .estado-detalle {{ grid-column: 2; }} }}
+</style></head>
+<body>
+{barra_superior("/metricas")}
+<main class="tablero">
+  <div class="cabecera"><h1>Métricas</h1>
+    <p>Uso y disponibilidad del sistema en las últimas {escape(str(m.get("ventana_horas", 24)))} horas. Fuente: GET /api/metricas.</p></div>
+  {aviso}
+  <section class="bloque"><div class="bloque-titulo"><h2>Disponibilidad</h2>
+    <span class="etiqueta">Estado global: {escape(str(estado.get("global", "-")))}</span></div><ul class="estados">{disponibilidad}</ul></section>
+
+  <section class="bloque"><div class="bloque-titulo"><h2>Uso: predicciones por hora</h2>
+    <span class="etiqueta">{int(pred.get("total", 0) or 0)} en la ventana · SageMaker {int(por_origen.get("sagemaker", 0))} · respaldo {int(por_origen.get("reserva", 0))}</span></div>
+    <div class="grafico"><canvas id="g-hora"></canvas></div></section>
+
+  <div class="dos">
+    <section class="bloque"><div class="bloque-titulo"><h2>Latencia de POST /api/predict</h2>{veredicto}</div>
+      <div class="cifras">
+        <div class="cifra"><div class="valor">{_ms(lat.get("p50"))}</div><div class="rotulo">p50</div></div>
+        <div class="cifra"><div class="valor">{_ms(lat.get("p95"))}</div><div class="rotulo">p95 (requisito &lt; {escape(str(objetivo))} ms)</div></div>
+        <div class="cifra"><div class="valor">{int(lat.get("muestras", 0) or 0)}</div><div class="rotulo">Muestras</div></div>
+      </div>
+      <p class="nota" style="margin:.6rem 0 0">{escape(str(lat.get("fuente", "")))}</p></section>
+    <section class="bloque"><div class="bloque-titulo"><h2>Caso: recomendaciones</h2></div>
+      <div class="cifras">
+        <div class="cifra"><div class="valor">{int(reco.get("entregadas", 0) or 0)}</div><div class="rotulo">Recomendaciones entregadas</div></div>
+        <div class="cifra"><div class="valor">{_pct(reco.get("proporcion_lista_reserva"))}</div><div class="rotulo">Proporción con lista de reserva</div></div>
+        <div class="cifra"><div class="valor">{int(reco.get("productos_mostrados", 0) or 0)}</div><div class="rotulo">Productos mostrados</div></div>
+      </div></section>
+  </div>
+
+  <section class="bloque"><div class="bloque-titulo"><h2>Errores y modo degradado</h2>
+    <span class="etiqueta">Respuestas HTTP: {respuestas}</span></div>
+    <div class="tabla"><table><thead><tr><th>Indicador</th><th class="num">Tasa</th><th>Detalle</th></tr></thead>
+    <tbody>{tabla_errores}</tbody></table></div></section>
+
+  <section class="bloque"><div class="bloque-titulo"><h2>Modelo</h2></div>
+    <dl class="modelo">
+      <div><dt>Endpoint de SageMaker</dt><dd>{escape(str(ver.get("endpoint_sagemaker") or "-"))}</dd></div>
+      <div><dt>Versión en uso</dt><dd>{escape(str(ver_pred.get("actual") or "-"))}</dd></div>
+      <div><dt>Fecha de entrenamiento</dt><dd>{escape(MODELO_FECHA_ENTRENAMIENTO)}</dd></div>
+      <div><dt>Última predicción</dt><dd>{escape(str(ver_pred.get("ultima_prediccion") or "-")[:16].replace("T", " "))}</dd></div>
+      <div><dt>LLM</dt><dd>{escape(str(ver.get("llm") or "-"))}</dd></div>
+    </dl></section>
+</main>
+<script>
+const D = {datos};
+Chart.defaults.font.family = "'IBM Plex Sans', system-ui, sans-serif";
+new Chart(document.getElementById("g-hora"), {{
+  type: "bar",
+  data: {{ labels: D.horas, datasets: [
+    {{ label: "SageMaker", data: D.sm, backgroundColor: "#0f6b4f", borderRadius: 3 }},
+    {{ label: "Modelo de respaldo", data: D.res, backgroundColor: "#d79a1a", borderRadius: 3 }} ] }},
+  options: {{ maintainAspectRatio: false, scales: {{ x: {{ stacked: true, grid: {{ display: false }} }},
+    y: {{ stacked: true, beginAtZero: true, ticks: {{ precision: 0 }} }} }} }}
+}});
 </script>
 </body></html>"""
